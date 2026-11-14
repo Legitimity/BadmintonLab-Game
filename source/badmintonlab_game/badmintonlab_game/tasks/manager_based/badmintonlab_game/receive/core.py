@@ -670,6 +670,27 @@ def return_outcome_score(net_z: torch.Tensor, land_xy: torch.Tensor, margin: flo
     return s_net * s_x * s_y
 
 
+# S5b (11-14) return placement, receiver frame (we hit towards +x). The opponent's ready root mirrors ours
+# (play mirrors both horizontal axes); S4 self-rallies showed both sides recover to within ~0.23 m of it.
+OPP_READY_XY = (-READY_ROOT_XY[0], -READY_ROOT_XY[1])
+OPP_D_FULL = 2.6
+
+
+def return_placement(land_xy: torch.Tensor, x0: float = 2.0, x_full: float = 4.8, d_full: float = OPP_D_FULL,
+                     opp_xy: tuple = OPP_READY_XY) -> tuple[torch.Tensor, torch.Tensor]:
+    """(depth, away) in [0, 1] of a predicted return landing.
+
+    depth: linear from ``x0`` m to ``x_full`` m behind the net (deep balls push the opponent back);
+    away: distance from the opponent's ready position, full at ``d_full`` m (corners, deep or short-wide balls).
+    Both are meant to be multiplied by ``return_outcome_score`` so that only returns predicted in count.
+    """
+    x = land_xy[..., 0]
+    depth = torch.clamp((x - x0) / (x_full - x0), 0.0, 1.0)
+    opp = torch.tensor(opp_xy, device=land_xy.device, dtype=land_xy.dtype)
+    away = torch.clamp(torch.linalg.norm(land_xy - opp, dim=-1) / d_full, 0.0, 1.0)
+    return depth, away
+
+
 def return_result(touched: torch.Tensor, ended: torch.Tensor, won: torch.Tensor, bad: float = 0.2, miss: float = 0.5) -> torch.Tensor:
     """Ball-end event in [-miss, 1]: +1 return won the rally, -bad touched but faulted, -miss never touched.
 

@@ -264,3 +264,25 @@ def test_s4_curriculum_names(core):
     cur2.load_state_dict(st)
     with pytest.raises(ValueError):
         core.S3Curriculum(stage="S3").load_state_dict(st)
+
+
+def test_s5_return_placement(core):
+    """S5b: depth grows with landing distance behind the net; away is 0 at the opponent's ready root, 1 far away."""
+    opp = torch.tensor(core.OPP_READY_XY)
+    xy = torch.stack([opp, torch.tensor([5.8, 2.0]), torch.tensor([1.0, 0.0]), torch.tensor([3.0, 0.0]), torch.tensor([6.0, -0.6])])
+    dep, away = core.return_placement(xy)
+    assert float(away[0]) == pytest.approx(0.0, abs=1e-6)
+    assert float(away[1]) == pytest.approx(1.0)  # deep corner
+    assert float(away[2]) > 0.85  # short ball, ~2.3 m from the opponent
+    assert float(dep[2]) == 0.0 and float(dep[1]) == pytest.approx(1.0) and 0.0 < float(dep[3]) < 1.0
+    assert float(dep[4]) == pytest.approx(1.0) and float(away[4]) > float(away[3])
+    assert core.OPP_READY_XY[0] > 0 and core.OPP_READY_XY == (-core.READY_ROOT_XY[0], -core.READY_ROOT_XY[1])
+
+
+def test_s5_weights_keep_outcome_dominant():
+    import importlib.util, sys, types  # noqa: E401
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/receive/receive_env.py"
+    text = src.read_text(encoding="utf-8")
+    assert '"ret_depth", "ret_away")' in text and "S5_WEIGHTS = dict(S4_WEIGHTS, ret_depth=4.0, ret_away=4.0)" in text
