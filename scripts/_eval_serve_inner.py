@@ -60,7 +60,8 @@ def main():
     pols = [_load(args.model0, device), _load(args.model1, device)]
     me, other = args.ours, 1 - args.ours
     n = u.num_envs
-    keys = ("rallies", "legal", "served_in", "served_in_standing", "height", "double", "no_hit", "net", "out", "fell", "watchdog", "hits_ours")
+    keys = ("rallies", "legal", "served_in", "served_in_standing", "height", "double", "no_hit", "net", "out", "fell", "watchdog", "hits_ours",
+            "won", "lost")  # 11-14: won/lost = play's rally winner (any reason); watchdog rallies are neither
     stats = {"serve": {k: 0 for k in keys}, "receive": {k: 0 for k in keys}}
     dims = [int(obs["player_0"].shape[-1]), int(obs["player_1"].shape[-1])]
     server = u.next_hitter.clone()
@@ -150,6 +151,8 @@ def main():
                     s["watchdog"] += 1
                     continue
                 won = int(info["rally_winner"][i]) == me
+                s["won"] += int(won)
+                s["lost"] += int(not won)
                 height = bool(info["serve_height_fault"][i]) and role == "serve" and not won
                 double = bool(info["double_hit_fault"][i]) and not won
                 s["height"] += int(height)
