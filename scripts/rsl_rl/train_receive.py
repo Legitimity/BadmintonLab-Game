@@ -43,6 +43,11 @@ parser.add_argument("--other_std", type=float, default=0.3)
 parser.add_argument("--no_curriculum", action="store_true")
 parser.add_argument("--level", type=int, default=0, help="Start feeder level (fixed if --no_curriculum).")
 parser.add_argument("--stage", default="S1", choices=("S1", "S2", "S3", "S4", "S5"))
+# 11-15 S5b-v2: --s5_weights v2 (ret_press replaces ret_away, depth 6, press 8); --blend_from S5 when starting from
+# an S5b checkpoint, with --fresh_curriculum so the 200-iteration blend and the s5_* milestones restart.
+parser.add_argument("--s5_weights", default="v1", choices=("v1", "v2"))
+parser.add_argument("--blend_from", default="S4", choices=("S4", "S5"))
+parser.add_argument("--fresh_curriculum", action="store_true", help="reset the stage counter after --init_from")
 # 11-14 S5 (S5b): S4 environment (rally returns, recovery) plus return placement terms ret_depth / ret_away,
 # blended in from the S4 weights over 200 iterations; s5_* milestones.
 # 11-12 S4 (rally practice): opponent returns for the 2nd+ ball, weak-cell weights from a grid test, recovery event.
@@ -86,7 +91,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 import badmintonlab_game.tasks  # noqa: E402,F401
 from badmintonlab_game.tasks.manager_based.badmintonlab_game import receive as _receive  # noqa: E402,F401
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive import core  # noqa: E402
-from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive.receive_env import S1_WEIGHTS, S2_WEIGHTS, S3_WEIGHTS, S4_WEIGHTS, S5_WEIGHTS  # noqa: E402
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive.receive_env import S1_WEIGHTS, S2_WEIGHTS, S3_WEIGHTS, S4_WEIGHTS, S5_WEIGHTS, S5V2_WEIGHTS  # noqa: E402
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.physics import apply_physics  # noqa: E402
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive.agents import (  # noqa: E402
     EXTRA_MEAN,
@@ -165,6 +170,8 @@ def main(env_cfg, agent_cfg):
                                               stage=args_cli.stage, init_from=args_cli.init_from, dt_ms=args_cli.dt_ms,
                                               real_serves=args_cli.real_serves, real_frac=args_cli.real_frac, w=args_cli.w,
                                               real_style_w=args_cli.real_style_w, rally_frac=args_cli.rally_frac,
+                                              s5_weights=args_cli.s5_weights, blend_from=args_cli.blend_from,
+                                              fresh_curriculum=args_cli.fresh_curriculum,
                                               rally_grid=args_cli.rally_grid, rally_vmax=args_cli.rally_vmax, balls=env_cfg.balls_per_episode,
                                               t_return=args_cli.t_return,
                                               approach_cap=args_cli.approach_cap, v4=args_cli.v4, face_relax=args_cli.face_relax,
@@ -181,14 +188,20 @@ def main(env_cfg, agent_cfg):
         print(f"[INFO] {wrapped.num_envs} learners; {int(leg_mask.sum())} leg joints; feeder rows {len(unwrapped.table)}; log {log_dir}")
         print(f"[INFO] stage {args_cli.stage}; physics dt {unwrapped.physics_dt} s, decimation {env_cfg.decimation}", flush=True)
         if args_cli.stage in ("S4", "S5"):
-            s4w = dict(S5_WEIGHTS if args_cli.stage == "S5" else S4_WEIGHTS)
+            if args_cli.stage == "S5":
+                s4w = dict(S5V2_WEIGHTS if args_cli.s5_weights == "v2" else S5_WEIGHTS)
+            else:
+                s4w = dict(S4_WEIGHTS)
             for kv in args_cli.w:
                 k, v = kv.split("=")
                 if k not in s4w:
                     raise SystemExit(f"unknown weight {k}")
                 s4w[k] = float(v)
             # start weights: what the init checkpoint was trained with (S3 run: approach=1; S5 starts from S4/S5a)
-            s3w = dict(S4_WEIGHTS) if args_cli.stage == "S5" else dict(S3_WEIGHTS, approach=1.0)
+            if args_cli.stage == "S5":
+                s3w = dict(S5_WEIGHTS) if args_cli.blend_from == "S5" else dict(S4_WEIGHTS)
+            else:
+                s3w = dict(S3_WEIGHTS, approach=1.0)
             cur = core.S3Curriculum(s2_weights=s3w, s3_weights=s4w, stage=args_cli.stage, blend_iters=200)
             unwrapped.set_level(cur.level)
             unwrapped.set_s3(True, args_cli.s3_timeout_s)
@@ -283,6 +296,11 @@ def main(env_cfg, agent_cfg):
                 raise SystemExit(f"--stage {args_cli.stage} needs --init_from <checkpoint>")
             # Weights, optimizer state and learning rate continue from S1 (spec 2.1: never a fresh Adam).
             runner.load(args_cli.init_from)
+            if args_cli.fresh_curriculum and getattr(runner, "recv_curriculum", None) is not None:
+                c = runner.recv_curriculum
+                c.iters_in_stage, c.history = 0, []
+                runner.apply_recv_params()
+                print(f"[INFO] fresh {c.stage} curriculum after init_from (blend restarts)", flush=True)
             ls = runner.alg.policy.log_std.data
             lm = leg_mask.to(ls.device)
             import math as _m

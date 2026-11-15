@@ -34,7 +34,7 @@ DENSE = ("track", "face_front", "base_height", "base_orientation", "feet_air_tim
          "no_double_flight", "feet_slide", "acc_reg", "hold_ready", "approach",
          "racket_style", "torque", "energy")  # fmt: skip
 EVENTS = ("touchdown_speed", "gait_symmetry", "fall", "swing", "contact", "ret_pred", "ret_result", "recover",
-          "ret_depth", "ret_away")
+          "ret_depth", "ret_away", "ret_press")
 TERMS = DENSE + EVENTS
 S1_WEIGHTS = dict(
     track=4.0, approach=2.0, face_front=0.5, base_height=-10.0, base_orientation=-2.0, feet_air_time=1.0, step_height=0.5,
@@ -66,11 +66,15 @@ S4_WEIGHTS = dict(S3_WEIGHTS, approach=1.0, recover=5.0)
 # step after our hit, physics-predicted landing, PACE-style) and gated by the predicted-in score: deep returns and
 # returns away from the opponent's ready position. ret_pred / ret_result (10 / 10) stay the dominant terms.
 S5_WEIGHTS = dict(S4_WEIGHTS, ret_depth=4.0, ret_away=4.0)
+# S5b-v2 (11-15): S5b moved the returns only ~0.5 m deeper in 9 h and ret_away barely moved (a slow ball to a
+# corner is easy to reach). ret_press scores the walking speed the opponent needs (opponent_pressure), replacing
+# ret_away; depth raised; ret_pred / ret_result stay at 10 / 10.
+S5V2_WEIGHTS = dict(S5_WEIGHTS, ret_depth=6.0, ret_away=0.0, ret_press=8.0)
 SWING_UPPER = ("Waist", "Right_Shoulder_Pitch", "Right_Shoulder_Roll", "Right_Elbow_Pitch", "Right_Elbow_Yaw")
 STAT_KEYS = ("balls", "station_ok", "face_ok", "d_sum", "head_sum", "touch", "episodes", "falls", "vel_sum", "vel_n", "fall_low", "fall_tilt", "fall_step_sum", "timeouts",
              "ended", "hit", "ret_in", "ret_net", "ret_out", "epos_sum", "eori_sum", "vn_sum", "swing_sum",
              "ret_over", "pred_sum", "pred_n", "f_ended", "f_hit", "f_ret_in", "f_ret_over", "home_d_sum", "home_n",
-             "rec_n", "rec_d_sum", "rec_ok", "rin_n", "rin_x_sum", "rin_away_sum", "rin_deep")  # fmt: skip
+             "rec_n", "rec_d_sum", "rec_ok", "rin_n", "rin_x_sum", "rin_away_sum", "rin_deep", "rin_vreq_sum", "rin_hard", "rin_inv")  # fmt: skip
 N_LVL = 8  # V4 speed levels (legacy distance levels use 0-3)
 
 
@@ -568,6 +572,7 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         score = torch.zeros_like(d)
         depth_s = torch.zeros_like(d)
         away_s = torch.zeros_like(d)
+        press_s = torch.zeros_like(d)
         if (w["ret_pred"] != 0.0 or self.s3) and bool(self.pred_pending.any()):
             ids = self.pred_pending.nonzero(as_tuple=False).squeeze(-1)
             pos = self._shuttle.data.root_pos_w[ids] - self.scene.env_origins[ids]
@@ -580,12 +585,17 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
             dep, away = core.return_placement(land)
             depth_s[ids] = dep * sc
             away_s[ids] = away * sc
+            pr, vreq, pok = core.opponent_pressure(pos, vel)
+            press_s[ids] = pr * sc
             good = sc > 0.5  # predicted in (net margin and court): placement stats of those returns
             gf = good.float()
             self.stats[STAT_KEYS.index("rin_n")] += gf.sum()
             self.stats[STAT_KEYS.index("rin_x_sum")] += (gf * land[:, 0]).sum()
             self.stats[STAT_KEYS.index("rin_away_sum")] += (gf * away * core.OPP_D_FULL).sum()
             self.stats[STAT_KEYS.index("rin_deep")] += (gf * (land[:, 0] > 4.5).float()).sum()
+            self.stats[STAT_KEYS.index("rin_vreq_sum")] += (gf * vreq).sum()
+            self.stats[STAT_KEYS.index("rin_hard")] += (gf * (pok & (vreq > 2.4)).float()).sum()
+            self.stats[STAT_KEYS.index("rin_inv")] += (gf * (~pok).float()).sum()
             self.pred_over[ids] = torch.isfinite(net_z) & (net_z > core.NET_H_RET) & ~lost
             self.stats[STAT_KEYS.index("pred_sum")] += sc.sum()
             self.stats[STAT_KEYS.index("pred_n")] += float(ids.numel())
@@ -594,6 +604,7 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         v["ret_pred"] = w["ret_pred"] * score / dt
         v["ret_depth"] = w["ret_depth"] * depth_s / dt
         v["ret_away"] = w["ret_away"] * away_s / dt
+        v["ret_press"] = w["ret_press"] * press_s / dt
         v["ret_result"] = w["ret_result"] * core.return_result(self._touched_end, self._ended_now, self._won_now) / dt
         v["recover"] = w["recover"] * core.r_track(self._rec_d) * self._rec_pending.float() / dt
         self._rec_pending = torch.zeros_like(self._rec_pending)
@@ -680,6 +691,9 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         out["rin_x"] = c["rin_x_sum"] / c["rin_n"] if c["rin_n"] else nan
         out["rin_away"] = c["rin_away_sum"] / c["rin_n"] if c["rin_n"] else nan
         out["rin_deep"] = c["rin_deep"] / c["rin_n"] if c["rin_n"] else nan
+        out["rin_vreq"] = c["rin_vreq_sum"] / c["rin_n"] if c["rin_n"] else nan  # invalid counted as 0
+        out["rin_hard"] = c["rin_hard"] / c["rin_n"] if c["rin_n"] else nan
+        out["rin_inv"] = c["rin_inv"] / c["rin_n"] if c["rin_n"] else nan
         # First ball of an episode over all sources (= a play rally start).
         a1 = sum(r[0] for r in src1)
         e1 = sum(r[2] for r in src1)

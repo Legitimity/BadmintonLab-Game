@@ -691,6 +691,28 @@ def return_placement(land_xy: torch.Tensor, x0: float = 2.0, x_full: float = 4.8
     return depth, away
 
 
+def opponent_pressure(pos: torch.Tensor, vel: torch.Tensor, v_full: float = 3.0, v_zero: float = 1.0,
+                      invalid: float = 0.5) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """S5b-v2 (11-15): how hard our return is for the opponent to reach, in [0, 1].
+
+    The shuttle just after our hit (receiver frame, flying towards +x) is mirrored into the opponent's frame
+    (play mirrors both horizontal axes), then the same intercept predictor / station / required speed used for
+    our own incoming balls gives the opponent's walking speed needed from its ready root (ours mirrored).
+    Score: linear from ``v_zero`` (comfortable) to ``v_full`` m/s (our own receive degrades above ~2.4 m/s).
+    Returns without an intercept in the hitting band get ``invalid`` (neutral; e.g. very slow high balls whose
+    intercept is beyond the predictor horizon must not score as hard). Returns (score, v_req, valid).
+    """
+    m = torch.tensor((-1.0, -1.0, 1.0), device=pos.device, dtype=pos.dtype)
+    pt, t, ok = predict_intercept_multi(pos * m, vel * m)
+    station = station_from_intercept(pt[:, :2])
+    ready = torch.tensor(READY_ROOT_XY, device=pos.device, dtype=pos.dtype)
+    d_need = torch.linalg.norm(station - ready, dim=-1)
+    v_req = required_speed(d_need, t)
+    s = torch.clamp((v_req - v_zero) / (v_full - v_zero), 0.0, 1.0)
+    s = torch.where(ok, s, torch.full_like(s, invalid))
+    return s, torch.where(ok, v_req, torch.zeros_like(v_req)), ok
+
+
 def return_result(touched: torch.Tensor, ended: torch.Tensor, won: torch.Tensor, bad: float = 0.2, miss: float = 0.5) -> torch.Tensor:
     """Ball-end event in [-miss, 1]: +1 return won the rally, -bad touched but faulted, -miss never touched.
 

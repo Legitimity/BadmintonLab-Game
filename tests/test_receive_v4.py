@@ -285,4 +285,29 @@ def test_s5_weights_keep_outcome_dominant():
 
     src = Path(__file__).resolve().parents[1] / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/receive/receive_env.py"
     text = src.read_text(encoding="utf-8")
-    assert '"ret_depth", "ret_away")' in text and "S5_WEIGHTS = dict(S4_WEIGHTS, ret_depth=4.0, ret_away=4.0)" in text
+    assert '"ret_depth", "ret_away"' in text and "S5_WEIGHTS = dict(S4_WEIGHTS, ret_depth=4.0, ret_away=4.0)" in text
+
+
+def test_s5v2_opponent_pressure_mirrors_our_receive(core):
+    """S5b-v2: a ball we hit is, for the opponent, an incoming ball of the mirrored frame. Taking rally-table
+    rows (incoming to us) and mirroring them into 'our hit' form must give back the table's required speed."""
+    tab, _, _ = core.build_rally_table(n=60_000, seed=5)
+    m = torch.tensor((-1.0, -1.0, 1.0))
+    s, vreq, ok = core.opponent_pressure(tab.launch_pos * m, tab.launch_vel * m)
+    assert bool(ok.all())  # every rally-table row has an intercept
+    ref = core.required_speed(tab.d_need, tab.t_arr)
+    assert torch.allclose(vreq, ref, atol=1e-4)
+    assert float(s.min()) >= 0.0 and float(s.max()) <= 1.0
+    hard = ref > 2.0  # rally table keeps v_req <= 2.4
+    easy = ref < 1.0
+    assert bool(hard.any()) and bool(easy.any())
+    assert float(s[hard].min()) > 0.49 and float(s[easy].max()) == 0.0
+
+
+def test_s5v2_weights():
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/receive/receive_env.py"
+    text = src.read_text(encoding="utf-8")
+    assert '"ret_depth", "ret_away", "ret_press")' in text
+    assert "S5V2_WEIGHTS = dict(S5_WEIGHTS, ret_depth=6.0, ret_away=0.0, ret_press=8.0)" in text
