@@ -10,6 +10,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 from isaaclab.app import AppLauncher
 
@@ -107,7 +108,53 @@ def main():
     trace = []  # per step: [t, shuttle xyz, robot0 xyz, robot1 xyz, hit0, hit1, resolved] for courts < tk
     rally_id = torch.zeros(n, dtype=torch.long, device=device)
     rob = [u.scene["robot_0"], u.scene["robot_1"]]
+    # 11-16 switch probe: for every side whose model is a combo (combo_meta.json next to policy.pt), re-evaluate
+    # the combo's serve/receive switch on the observation it sees and count serve-mode steps outside that side's
+    # own opening serve (false triggers), plus missed serve-mode steps during its opening serve.
+    probe = {}
+    for sd, mp in ((0, args.model0), (1, args.model1)):
+        meta = Path(mp).parent / "combo_meta.json"
+        if meta.exists():
+            mm = json.loads(meta.read_text(encoding="utf-8"))
+            probe[sd] = dict(r=float(mm["r_serve"]), v=float(mm["v_serve"]), exp_steps=0, exp_on=0, exp_rallies=0, exp_rally_on=0,
+                             false_steps=0, false_rallies=0, false_lost=0, false_won=0, false_open=0, events=[])
+    side_hits = torch.zeros(n, 2, dtype=torch.long, device=device)
+    false_flag = torch.zeros(n, 2, dtype=torch.bool, device=device)
+    exp_flag = torch.zeros(n, 2, dtype=torch.bool, device=device)
+
+    def switch_flag(o, r_s, v_s):
+        zz = -o[:, 23:26]
+        zz = zz / torch.linalg.norm(zz, dim=-1, keepdim=True).clamp(min=1e-6)
+        vv = o[:, 8:11] + o[:, 17:20]
+        pp = o[:, 5:8]
+        v_h = vv - (vv * zz).sum(-1, keepdim=True) * zz
+        p_h = pp - (pp * zz).sum(-1, keepdim=True) * zz
+        f = (o[:, 99] < 0.5) & (torch.linalg.norm(p_h, dim=-1) < r_s) & (torch.linalg.norm(v_h, dim=-1) < v_s)
+        return f, torch.linalg.norm(p_h, dim=-1), torch.linalg.norm(v_h, dim=-1)
+
     while total < args.rallies * n:
+        for sd, pb in probe.items():
+            o = obs[f"player_{sd}"]
+            if o.shape[-1] < 100:
+                continue
+            f, ph, vh = switch_flag(o, pb["r"], pb["v"])
+            expected = (server == sd) & (side_hits[:, sd] == 0)
+            pb["exp_steps"] += int(expected.sum())
+            pb["exp_on"] += int((expected & f).sum())
+            exp_flag[:, sd] |= expected & f
+            bad = f & ~expected
+            if bad.any():
+                pb["false_steps"] += int(bad.sum())
+                newb = bad & ~false_flag[:, sd]
+                if newb.any() and len(pb["events"]) < 300:
+                    sz = u._shuttle.data.root_pos_w[:, 2] - u.scene.env_origins[:, 2]
+                    sx = u._shuttle.data.root_pos_w[:, 0] - u.scene.env_origins[:, 0]
+                    own = (sx < 0) if sd == 0 else (sx > 0)
+                    for i in newb.nonzero().flatten().tolist()[: 300 - len(pb["events"])]:
+                        pb["events"].append(dict(t=round(sim_t - float(started[i]), 2), ph=round(float(ph[i]), 2), vh=round(float(vh[i]), 2),
+                                                 sz=round(float(sz[i]), 2), own_half=bool(own[i]), hits_side=int(side_hits[i, sd]),
+                                                 hits_all=int(all_hits[i]), server=int(server[i])))
+                false_flag[:, sd] |= bad
         with torch.inference_mode():
             a0 = pols[0](obs["player_0"]).to(device=device, dtype=torch.float32)
             a1 = pols[1](obs["player_1"]).to(device=device, dtype=torch.float32)
@@ -129,6 +176,8 @@ def main():
         ours_hits += new_hit.long()
         opp_hit = torch.where(resolved, pre_opp_hit, u.just_hit[:, other])
         all_hits += new_hit.long() + opp_hit.long()
+        side_hits[:, me] += new_hit.long()
+        side_hits[:, other] += opp_hit.long()
         if opp_hit.any():
             xy = robot.data.root_pos_w[:, :2] - u.scene.env_origins[:, :2]
             dh = torch.linalg.norm(xy - ready_xy, dim=-1)
@@ -143,6 +192,18 @@ def main():
         done = resolved | stuck
         if done.any():
             for i in done.nonzero().flatten().tolist():
+                for sd, pb in probe.items():
+                    if int(server[i]) == sd:
+                        pb["exp_rallies"] += 1
+                        pb["exp_rally_on"] += int(exp_flag[i, sd])
+                    if false_flag[i, sd]:
+                        pb["false_rallies"] += 1
+                        if stuck[i] and not info["rally_resolved"][i]:
+                            pb["false_open"] += 1
+                        else:
+                            w_sd = int(info["rally_winner"][i]) == sd
+                            pb["false_won"] += int(w_sd)
+                            pb["false_lost"] += int(not w_sd)
                 role = "serve" if int(server[i]) == me else "receive"
                 s = stats[role]
                 s["rallies"] += 1
@@ -188,6 +249,9 @@ def main():
             hit_t[done] = -1.0
             started[done] = sim_t
             rally_id[done] += 1
+            side_hits[done] = 0
+            false_flag[done] = False
+            exp_flag[done] = False
     def summary(xs):
         if not xs:
             return None
@@ -207,7 +271,12 @@ def main():
     if home_at_opp_hit:
         out_home["within_0.5"] = sum(x < 0.5 for x in home_at_opp_hit) / len(home_at_opp_hit)
         out_home["within_1.0"] = sum(x < 1.0 for x in home_at_opp_hit) / len(home_at_opp_hit)
-    out = dict(home_d_at_opp_hit=out_home, obs_dims=dims, num_envs=n, seed=args.seed, wall_s=time.time() - wall, **stats)
+    out_probe = {}
+    for sd, pb in probe.items():
+        ev = pb.pop("events")
+        out_probe[str(sd)] = dict(pb, events_head=ev[:40], n_events=len(ev),
+                                  ev_own_half=sum(e["own_half"] for e in ev), ev_low=sum(e["sz"] < 0.8 for e in ev))
+    out = dict(switch_probe=out_probe, home_d_at_opp_hit=out_home, obs_dims=dims, num_envs=n, seed=args.seed, wall_s=time.time() - wall, **stats)
     if args.trace_out:
         torch.save({"cols": ["t", "rally", "sx", "sy", "sz", "r0x", "r0y", "r0z", "r1x", "r1y", "r1z", "hit0", "hit1", "resolved", "stuck"],
                     "data": torch.stack(trace, 1), "ours": me, "step_dt": float(u.step_dt)}, args.trace_out)
