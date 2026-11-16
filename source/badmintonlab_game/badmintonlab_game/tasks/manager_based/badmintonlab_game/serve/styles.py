@@ -70,6 +70,13 @@ STYLES = {
                     v_close_penalty_scale=3.0),
         weights=dict(land_target=5.0, apex=2.0, net_clear=1.0),
     ),
+    # P7 L3 (11-16): mirror of L2 on the receiver's body (-y) side; started from st_s3_wide_bh (hits -y at 14 m/s).
+    "l3_flat_long_wide_bh": dict(
+        params=dict(land_x_t=4.8, land_y_t=-1.6, land_sigma=0.6, land_tail=2.0, apex_sign=-1.0, apex_scale=1.2, apex_ref=3.2,
+                    net_clear_t=0.3, net_clear_sigma=0.3, x_long_safe=6.2, y_safe=2.25, v_close_max=15.0,
+                    v_close_penalty_scale=3.0),
+        weights=dict(land_target=5.0, apex=2.0, net_clear=1.0),
+    ),
     "s6_short_wide": dict(
         params=dict(land_x_t=0.9, land_y_t=1.8, net_clear_t=0.15, net_clear_sigma=0.3),
         weights=dict(land_target=5.0, net_clear=1.0),
@@ -86,6 +93,8 @@ TARGET_SCHEDULES = {
                          window=50, min_iters=150),
     "l2_flat_long_wide": dict(steps=[(3.6, 1.0, 1.0), (4.2, 0.8, 2.0), (4.8, 0.6, 2.0)], gate_in=0.95, gate_dx=0.6,
                               window=50, min_iters=150),
+    "l3_flat_long_wide_bh": dict(steps=[(3.6, 1.0, 1.0), (4.2, 0.8, 2.0), (4.8, 0.6, 2.0)], gate_in=0.95, gate_dx=0.6,
+                                 window=50, min_iters=150),
 }
 
 

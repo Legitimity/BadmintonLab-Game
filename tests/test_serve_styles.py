@@ -130,3 +130,11 @@ def test_p7_flat_long_presets_and_schedule():
     assert float(s[0]) == pytest.approx(1.0) and 0.0 < float(s[1]) < 1.0 and float(s[2]) == 0.0
     # default (apex_ref < 0) unchanged for the high-arc styles
     assert float(sr.apex_score(torch.tensor([3.5]), torch.tensor([1.0]), sr.ServeRewardParams(apex_sign=1.0, apex_scale=2.5))[0]) == pytest.approx(1.0)
+
+
+def test_p7_l3_mirrors_l2():
+    p2, w2 = styles.style_config("l2_flat_long_wide")
+    p3, w3 = styles.style_config("l3_flat_long_wide_bh")
+    assert p3["land_y_t"] == -p2["land_y_t"] and w3 == w2
+    assert {k: v for k, v in p3.items() if k != "land_y_t"} == {k: v for k, v in p2.items() if k != "land_y_t"}
+    assert styles.TargetSchedule("l3_flat_long_wide_bh").steps == styles.TargetSchedule("l2_flat_long_wide").steps
