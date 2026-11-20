@@ -1,5 +1,13 @@
 """Receive-expert actor observations (P5 V3.1): the 95-D serve observation plus a 5-D intercept prediction.
 
+SIDE HANDLING (for the evaluator, 11-20): this one file serves both sides unchanged. Copy it as-is to
+``player0_cfg.py`` or ``player1_cfg.py``; the side is taken from the module name it is imported under
+(``..._player0_cfg`` -> robot_0 / player_0 / negative-x half, ``..._player1_cfg`` -> robot_1 / player_1 /
+positive-x half, mirrored). Asset references (``robot_{side}``), the action name, the ready pose
+(x, y mirrored, yaw + pi) and the side flag of every observation are all derived from that side, so no
+manual edit is needed. Under any other module name the ``SIDE`` constant below is used (training code).
+本文件两侧通用：原样复制为 player0_cfg.py 或 player1_cfg.py 即可，侧别由导入时的模块名自动判定，无需修改。
+
 Generated from serve/player_cfg.py (same ready pose and events); self-contained for submission.
 Original header follows.
 
@@ -271,5 +279,18 @@ def make_obs_cfg(side: int) -> type:
     return ObsCfg
 
 
-ObsCfg = make_obs_cfg(SIDE)
-EventsCfg = make_events_cfg(SIDE)
+def _detect_side(default: int) -> int:
+    """Side from the module / file name: player0_cfg -> 0, player1_cfg -> 1, else ``default``."""
+    import os
+
+    names = [__name__.rsplit(".", 1)[-1], os.path.splitext(os.path.basename(globals().get("__file__") or ""))[0]]
+    for nm in names:
+        if nm in ("player0_cfg", "player1_cfg"):
+            return int(nm[6])
+    return default
+
+
+ACTIVE_SIDE = _detect_side(SIDE)
+ObsCfg = make_obs_cfg(ACTIVE_SIDE)
+EventsCfg = make_events_cfg(ACTIVE_SIDE)
+print(f"[player_cfg] {__name__}: side {ACTIVE_SIDE} (robot_{ACTIVE_SIDE}, player_{ACTIVE_SIDE})", flush=True)
