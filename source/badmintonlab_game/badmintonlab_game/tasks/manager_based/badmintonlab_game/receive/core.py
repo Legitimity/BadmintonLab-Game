@@ -713,6 +713,25 @@ def opponent_pressure(pos: torch.Tensor, vel: torch.Tensor, v_full: float = 3.0,
     return s, torch.where(ok, v_req, torch.zeros_like(v_req)), ok
 
 
+def hard_return_score(v_req: torch.Tensor, valid: torch.Tensor, v_lo: float = 2.0, v_hi: float = 2.8) -> torch.Tensor:
+    """S5c (11-25): extra pay for returns the opponent can hardly reach (required walking speed above ~2 m/s;
+    our own receive degrades above 2.4 m/s). Linear from ``v_lo`` to ``v_hi``; 0 without an intercept."""
+    s = torch.clamp((v_req - v_lo) / (v_hi - v_lo), 0.0, 1.0)
+    return torch.where(valid, s, torch.zeros_like(s))
+
+
+def cell_boost(cell_w: dict, boosts: dict) -> dict:
+    """S5c: multiply grid-cell weights. Keys: ``x<i>`` landing-distance band (0 = net), ``y<i>`` lateral column
+    (0 = receiver's forehand sideline, y < -1.55), ``a<i>`` apex tier (0 = flat). Factors of matching keys multiply."""
+    out = dict(cell_w)
+    for c in out:
+        ix, iy, ia = c // 15, (c // 3) % 5, c % 3
+        for k, f in boosts.items():
+            if (k[0] == "x" and int(k[1:]) == ix) or (k[0] == "y" and int(k[1:]) == iy) or (k[0] == "a" and int(k[1:]) == ia):
+                out[c] *= float(f)
+    return out
+
+
 def return_result(touched: torch.Tensor, ended: torch.Tensor, won: torch.Tensor, bad: float = 0.2, miss: float = 0.5) -> torch.Tensor:
     """Ball-end event in [-miss, 1]: +1 return won the rally, -bad touched but faulted, -miss never touched.
 

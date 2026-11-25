@@ -45,8 +45,10 @@ parser.add_argument("--level", type=int, default=0, help="Start feeder level (fi
 parser.add_argument("--stage", default="S1", choices=("S1", "S2", "S3", "S4", "S5"))
 # 11-15 S5b-v2: --s5_weights v2 (ret_press replaces ret_away, depth 6, press 8); --blend_from S5 when starting from
 # an S5b checkpoint, with --fresh_curriculum so the 200-iteration blend and the s5_* milestones restart.
-parser.add_argument("--s5_weights", default="v1", choices=("v1", "v2"))
-parser.add_argument("--blend_from", default="S4", choices=("S4", "S5"))
+parser.add_argument("--s5_weights", default="v1", choices=("v1", "v2", "v3"))
+parser.add_argument("--blend_from", default="S4", choices=("S4", "S5", "S5V2"))
+# 11-25 S5c: extra factors on the grid-cell weights of the opponent-return table, e.g. y0=1.6 a0=1.4
+parser.add_argument("--rally_boost", nargs="*", default=[], help="cell weight factors x<i>/y<i>/a<i>=f (needs --rally_grid)")
 parser.add_argument("--fresh_curriculum", action="store_true", help="reset the stage counter after --init_from")
 # 11-14 S5 (S5b): S4 environment (rally returns, recovery) plus return placement terms ret_depth / ret_away,
 # blended in from the S4 weights over 200 iterations; s5_* milestones.
@@ -91,7 +93,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 import badmintonlab_game.tasks  # noqa: E402,F401
 from badmintonlab_game.tasks.manager_based.badmintonlab_game import receive as _receive  # noqa: E402,F401
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive import core  # noqa: E402
-from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive.receive_env import S1_WEIGHTS, S2_WEIGHTS, S3_WEIGHTS, S4_WEIGHTS, S5_WEIGHTS, S5V2_WEIGHTS  # noqa: E402
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive.receive_env import S1_WEIGHTS, S2_WEIGHTS, S3_WEIGHTS, S4_WEIGHTS, S5_WEIGHTS, S5V2_WEIGHTS, S5V3_WEIGHTS  # noqa: E402
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.physics import apply_physics  # noqa: E402
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.receive.agents import (  # noqa: E402
     EXTRA_MEAN,
@@ -170,7 +172,7 @@ def main(env_cfg, agent_cfg):
                                               stage=args_cli.stage, init_from=args_cli.init_from, dt_ms=args_cli.dt_ms,
                                               real_serves=args_cli.real_serves, real_frac=args_cli.real_frac, w=args_cli.w,
                                               real_style_w=args_cli.real_style_w, rally_frac=args_cli.rally_frac,
-                                              s5_weights=args_cli.s5_weights, blend_from=args_cli.blend_from,
+                                              s5_weights=args_cli.s5_weights, blend_from=args_cli.blend_from, rally_boost=args_cli.rally_boost,
                                               fresh_curriculum=args_cli.fresh_curriculum,
                                               rally_grid=args_cli.rally_grid, rally_vmax=args_cli.rally_vmax, balls=env_cfg.balls_per_episode,
                                               t_return=args_cli.t_return,
@@ -189,7 +191,7 @@ def main(env_cfg, agent_cfg):
         print(f"[INFO] stage {args_cli.stage}; physics dt {unwrapped.physics_dt} s, decimation {env_cfg.decimation}", flush=True)
         if args_cli.stage in ("S4", "S5"):
             if args_cli.stage == "S5":
-                s4w = dict(S5V2_WEIGHTS if args_cli.s5_weights == "v2" else S5_WEIGHTS)
+                s4w = dict({"v1": S5_WEIGHTS, "v2": S5V2_WEIGHTS, "v3": S5V3_WEIGHTS}[args_cli.s5_weights])
             else:
                 s4w = dict(S4_WEIGHTS)
             for kv in args_cli.w:
@@ -199,7 +201,7 @@ def main(env_cfg, agent_cfg):
                 s4w[k] = float(v)
             # start weights: what the init checkpoint was trained with (S3 run: approach=1; S5 starts from S4/S5a)
             if args_cli.stage == "S5":
-                s3w = dict(S5_WEIGHTS) if args_cli.blend_from == "S5" else dict(S4_WEIGHTS)
+                s3w = dict({"S4": S4_WEIGHTS, "S5": S5_WEIGHTS, "S5V2": S5V2_WEIGHTS}[args_cli.blend_from])
             else:
                 s3w = dict(S3_WEIGHTS, approach=1.0)
             cur = core.S3Curriculum(s2_weights=s3w, s3_weights=s4w, stage=args_cli.stage, blend_iters=200)
@@ -217,10 +219,15 @@ def main(env_cfg, agent_cfg):
 
                 g = _json.load(open(args_cli.rally_grid, encoding="utf-8"))
                 cell_w = core.cell_weights_from_grid(g["per_row"], g["cell"], g["n_cells"])
+                if args_cli.rally_boost:
+                    cell_w = core.cell_boost(cell_w, _style_w(args_cli.rally_boost))
             tab, cells, rw = core.build_rally_table(device="cpu", cell_w=cell_w, v_max=args_cli.rally_vmax)
             unwrapped.set_rally(tab, rw, args_cli.rally_frac)
             cnt = torch.bincount(cells, minlength=75).view(5, 15).sum(-1).tolist()
             share = [float(rw[(cells // 15) == i].sum() / rw.sum()) for i in range(5)]
+            ys = [round(float(rw[((cells // 3) % 5) == i].sum() / rw.sum()), 3) for i in range(5)]
+            asr = [round(float(rw[(cells % 3) == i].sum() / rw.sum()), 3) for i in range(3)]
+            print(f"[INFO] rally sampled share per y-column (fh..bh) {ys}; per apex (flat/mid/high) {asr}; boost {args_cli.rally_boost}", flush=True)
             print(f"[INFO] S4 rally table {len(tab)} rows; rows per x-band {cnt}; sampled share per x-band {[round(x, 3) for x in share]}; "
                   f"cell weights {'from ' + args_cli.rally_grid if cell_w else 'equal'}", flush=True)
             print(f"[INFO] {args_cli.stage} weights {s4w}; balls {env_cfg.balls_per_episode}; rally_frac {args_cli.rally_frac}; "

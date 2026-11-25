@@ -309,5 +309,30 @@ def test_s5v2_weights():
 
     src = Path(__file__).resolve().parents[1] / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/receive/receive_env.py"
     text = src.read_text(encoding="utf-8")
-    assert '"ret_depth", "ret_away", "ret_press")' in text
+    assert '"ret_depth", "ret_away", "ret_press"' in text
     assert "S5V2_WEIGHTS = dict(S5_WEIGHTS, ret_depth=6.0, ret_away=0.0, ret_press=8.0)" in text
+
+
+def test_s5c_hard_score_and_cell_boost(core):
+    v = torch.tensor([1.0, 2.0, 2.4, 2.8, 3.5, 3.0])
+    ok = torch.tensor([True, True, True, True, True, False])
+    s = core.hard_return_score(v, ok)
+    assert float(s[0]) == 0.0 and float(s[1]) == 0.0 and 0.4 < float(s[2]) < 0.6
+    assert float(s[3]) == pytest.approx(1.0) and float(s[4]) == pytest.approx(1.0) and float(s[5]) == 0.0
+    w = {c: 1.0 for c in range(75)}
+    b = core.cell_boost(w, {"y0": 2.0, "a0": 1.5})
+    c_fh_flat = 0 * 15 + 0 * 3 + 0
+    c_fh_high = 0 * 15 + 0 * 3 + 2
+    c_mid_flat = 0 * 15 + 2 * 3 + 0
+    c_mid_high = 2 * 15 + 2 * 3 + 2
+    assert b[c_fh_flat] == pytest.approx(3.0) and b[c_fh_high] == pytest.approx(2.0)
+    assert b[c_mid_flat] == pytest.approx(1.5) and b[c_mid_high] == pytest.approx(1.0)
+    assert w[c_fh_flat] == 1.0  # input not modified
+
+
+def test_s5v3_weights():
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/receive/receive_env.py"
+    text = src.read_text(encoding="utf-8")
+    assert "S5V3_WEIGHTS = dict(S5V2_WEIGHTS, ret_hard=4.0)" in text and '"ret_press", "ret_hard")' in text

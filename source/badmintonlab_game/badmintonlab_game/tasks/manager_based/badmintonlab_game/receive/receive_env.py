@@ -34,7 +34,7 @@ DENSE = ("track", "face_front", "base_height", "base_orientation", "feet_air_tim
          "no_double_flight", "feet_slide", "acc_reg", "hold_ready", "approach",
          "racket_style", "torque", "energy")  # fmt: skip
 EVENTS = ("touchdown_speed", "gait_symmetry", "fall", "swing", "contact", "ret_pred", "ret_result", "recover",
-          "ret_depth", "ret_away", "ret_press")
+          "ret_depth", "ret_away", "ret_press", "ret_hard")
 TERMS = DENSE + EVENTS
 S1_WEIGHTS = dict(
     track=4.0, approach=2.0, face_front=0.5, base_height=-10.0, base_orientation=-2.0, feet_air_time=1.0, step_height=0.5,
@@ -70,6 +70,9 @@ S5_WEIGHTS = dict(S4_WEIGHTS, ret_depth=4.0, ret_away=4.0)
 # corner is easy to reach). ret_press scores the walking speed the opponent needs (opponent_pressure), replacing
 # ret_away; depth raised; ret_pred / ret_result stay at 10 / 10.
 S5V2_WEIGHTS = dict(S5_WEIGHTS, ret_depth=6.0, ret_away=0.0, ret_press=8.0)
+# S5c (11-25): v2 plus a bonus for really hard returns (opponent needs > 2.0 m/s, full at 2.8), gated by the
+# predicted-in score like the other placement terms. Hard-ball share was 14% at the end of S5b-v2.
+S5V3_WEIGHTS = dict(S5V2_WEIGHTS, ret_hard=4.0)
 SWING_UPPER = ("Waist", "Right_Shoulder_Pitch", "Right_Shoulder_Roll", "Right_Elbow_Pitch", "Right_Elbow_Yaw")
 STAT_KEYS = ("balls", "station_ok", "face_ok", "d_sum", "head_sum", "touch", "episodes", "falls", "vel_sum", "vel_n", "fall_low", "fall_tilt", "fall_step_sum", "timeouts",
              "ended", "hit", "ret_in", "ret_net", "ret_out", "epos_sum", "eori_sum", "vn_sum", "swing_sum",
@@ -147,9 +150,9 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         self.real_src_id = None  # (rows,) style index of each real row
         self.real_names = []
         self.ball_src = z(n, dtype=torch.long)  # 0 synthetic, 1 + style index for real serves
-        self.src_stats = z(8, 4)  # per source: arrivals, station_ok, ended, hit
+        self.src_stats = z(12, 4)  # per source: arrivals, station_ok, ended, hit (11-25: 8 -> 12, syn + 7 real + rally = 9)
         # 11-09: same per source, first ball of an episode only (starts at the ready pose, like a play rally).
-        self.src_stats_first = z(8, 4)
+        self.src_stats_first = z(12, 4)
         self.approach_cap = 0.8
         self.sigma_p, self.sigma_r, self.sigma_v = 2.0, 8.0, 3.0
         self.n_star = core.target_normal(50.0, device=dev)
@@ -573,6 +576,7 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         depth_s = torch.zeros_like(d)
         away_s = torch.zeros_like(d)
         press_s = torch.zeros_like(d)
+        hard_s = torch.zeros_like(d)
         if (w["ret_pred"] != 0.0 or self.s3) and bool(self.pred_pending.any()):
             ids = self.pred_pending.nonzero(as_tuple=False).squeeze(-1)
             pos = self._shuttle.data.root_pos_w[ids] - self.scene.env_origins[ids]
@@ -587,6 +591,7 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
             away_s[ids] = away * sc
             pr, vreq, pok = core.opponent_pressure(pos, vel)
             press_s[ids] = pr * sc
+            hard_s[ids] = core.hard_return_score(vreq, pok) * sc
             good = sc > 0.5  # predicted in (net margin and court): placement stats of those returns
             gf = good.float()
             self.stats[STAT_KEYS.index("rin_n")] += gf.sum()
@@ -605,6 +610,7 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         v["ret_depth"] = w["ret_depth"] * depth_s / dt
         v["ret_away"] = w["ret_away"] * away_s / dt
         v["ret_press"] = w["ret_press"] * press_s / dt
+        v["ret_hard"] = w["ret_hard"] * hard_s / dt
         v["ret_result"] = w["ret_result"] * core.return_result(self._touched_end, self._ended_now, self._won_now) / dt
         v["recover"] = w["recover"] * core.r_track(self._rec_d) * self._rec_pending.float() / dt
         self._rec_pending = torch.zeros_like(self._rec_pending)
