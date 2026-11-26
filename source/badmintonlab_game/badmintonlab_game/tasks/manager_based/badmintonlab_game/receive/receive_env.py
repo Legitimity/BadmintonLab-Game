@@ -34,7 +34,7 @@ DENSE = ("track", "face_front", "base_height", "base_orientation", "feet_air_tim
          "no_double_flight", "feet_slide", "acc_reg", "hold_ready", "approach",
          "racket_style", "torque", "energy")  # fmt: skip
 EVENTS = ("touchdown_speed", "gait_symmetry", "fall", "swing", "contact", "ret_pred", "ret_result", "recover",
-          "ret_depth", "ret_away", "ret_press", "ret_hard")
+          "ret_depth", "ret_away", "ret_press", "ret_hard", "let_out", "out_touch")
 TERMS = DENSE + EVENTS
 S1_WEIGHTS = dict(
     track=4.0, approach=2.0, face_front=0.5, base_height=-10.0, base_orientation=-2.0, feet_air_time=1.0, step_height=0.5,
@@ -73,11 +73,16 @@ S5V2_WEIGHTS = dict(S5_WEIGHTS, ret_depth=6.0, ret_away=0.0, ret_press=8.0)
 # S5c (11-25): v2 plus a bonus for really hard returns (opponent needs > 2.0 m/s, full at 2.8), gated by the
 # predicted-in score like the other placement terms. Hard-ball share was 14% at the end of S5b-v2.
 S5V3_WEIGHTS = dict(S5V2_WEIGHTS, ret_hard=4.0)
+# S5d (11-26): S5c touched baseline serves that were going out (it reaches more balls now and never saw an out
+# ball in training). Out balls (build_out_table) are fed; leaving one alone pays let_out, touching it costs
+# out_touch; swing / contact / return terms are off for them and their station is the ready position.
+S5V4_WEIGHTS = dict(S5V3_WEIGHTS, let_out=10.0, out_touch=-10.0)
 SWING_UPPER = ("Waist", "Right_Shoulder_Pitch", "Right_Shoulder_Roll", "Right_Elbow_Pitch", "Right_Elbow_Yaw")
 STAT_KEYS = ("balls", "station_ok", "face_ok", "d_sum", "head_sum", "touch", "episodes", "falls", "vel_sum", "vel_n", "fall_low", "fall_tilt", "fall_step_sum", "timeouts",
              "ended", "hit", "ret_in", "ret_net", "ret_out", "epos_sum", "eori_sum", "vn_sum", "swing_sum",
              "ret_over", "pred_sum", "pred_n", "f_ended", "f_hit", "f_ret_in", "f_ret_over", "home_d_sum", "home_n",
-             "rec_n", "rec_d_sum", "rec_ok", "rin_n", "rin_x_sum", "rin_away_sum", "rin_deep", "rin_vreq_sum", "rin_hard", "rin_inv")  # fmt: skip
+             "rec_n", "rec_d_sum", "rec_ok", "rin_n", "rin_x_sum", "rin_away_sum", "rin_deep", "rin_vreq_sum", "rin_hard", "rin_inv",
+             "out_n", "out_touched", "out_let", "in_near_n", "in_near_hit", "pr_n", "pr_wide", "pr_long")  # fmt: skip
 N_LVL = 8  # V4 speed levels (legacy distance levels use 0-3)
 
 
@@ -117,6 +122,14 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         self.ball_touched_before_step = torch.zeros(n, dtype=torch.bool, device=dev)
         # S4: opponent returns (rally table) for the 2nd+ ball of an episode, recovery event at their launch.
         self.rally = None
+        self.strict_return = False  # S5d: return_outcome_score_strict
+        self.bad_return = 0.2  # ret_result penalty of a touched-but-lost ball
+        self.outt = None  # S5d out-ball table
+        self.out_frac = 0.0
+        self.out_src = 0
+        self._out_w = None
+        self.ball_is_out = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._out_end = torch.zeros(n, dtype=torch.bool, device=dev)
         self.rally_frac = 0.0
         self._rally_w = None
         self.rally_src = 0
@@ -228,6 +241,13 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         self.rally_frac = float(frac)
         self.rally_src = 1 + len(self.real_names)
 
+    def set_out(self, table, weights: torch.Tensor, frac: float) -> None:
+        """S5d: any ball is replaced by an out ball (lands outside our court) with probability ``frac``."""
+        self.outt = core.FeederTable(*(getattr(table, k).to(self.device) for k in ("launch_pos", "launch_vel", "int_pos", "t_arr", "d_need", "station")))
+        self._out_w = weights.to(self.device)
+        self.out_frac = float(frac)
+        self.out_src = 1 + len(self.real_names) + (1 if self.rally is not None else 0)
+
     def set_s3(self, on: bool, ball_timeout_s: float | None = None) -> None:
         self.s3 = bool(on)
         self.home_weight = 1.0 if on else 0.5
@@ -272,6 +292,14 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
             for k in f:
                 f[k] = torch.where(use.view(-1, *([1] * (f[k].dim() - 1))), getattr(self.rally, k)[rr], f[k])
             src = torch.where(use, torch.full_like(src, self.rally_src), src)
+        is_out = torch.zeros(ids.numel(), dtype=torch.bool, device=self.device)
+        if self.outt is not None and self.out_frac > 0.0:
+            is_out = torch.rand(ids.numel(), device=self.device) < self.out_frac
+            rr = torch.multinomial(self._out_w, ids.numel(), replacement=True)
+            for k in f:
+                f[k] = torch.where(is_out.view(-1, *([1] * (f[k].dim() - 1))), getattr(self.outt, k)[rr], f[k])
+            src = torch.where(is_out, torch.full_like(src, self.out_src), src)
+        self.ball_is_out[ids] = is_out
         # S4 recovery event: the opponent's return is launched now; if we touched the previous ball (same
         # episode), score our distance to the ready position on the next reward step.
         if self.weights.get("recover", 0.0) != 0.0:
@@ -451,6 +479,14 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         hit = self.ball_touched & ended
         won = self.rally_resolved & (self.rally_winner == 0)
         self._ended_now, self._won_now, self._touched_end = ended, won, self.ball_touched.clone()
+        self._out_end = self.ball_is_out.clone()
+        oe = (ended & self.ball_is_out).float()
+        s[STAT_KEYS.index("out_n")] += oe.sum()
+        s[STAT_KEYS.index("out_touched")] += (oe * self.ball_touched.float()).sum()
+        s[STAT_KEYS.index("out_let")] += (oe * (~self.ball_touched & won).float()).sum()
+        all_ended = ended
+        ended = ended & ~self.ball_is_out  # main stats: in-court balls only (comparable with S1-S5c)
+        hit = self.ball_touched & ended
         first_b = (self.balls_done == 0) & ended
         s[STAT_KEYS.index("ret_over")] += (hit & self.pred_over).float().sum()
         s[STAT_KEYS.index("f_ended")] += first_b.float().sum()
@@ -468,14 +504,15 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         sv = self.ball_src.clamp(max=ss.shape[0] - 1)
         ss[:, 0].index_add_(0, sv, a)
         ss[:, 1].index_add_(0, sv, a * (d < 0.35).float())
-        ss[:, 2].index_add_(0, sv, ended.float())
-        ss[:, 3].index_add_(0, sv, hit.float())
+        ss[:, 2].index_add_(0, sv, all_ended.float())
+        ss[:, 3].index_add_(0, sv, (self.ball_touched & all_ended).float())
         first = (self.balls_done == 0).float()
         sf = self.src_stats_first
         sf[:, 0].index_add_(0, sv, a * first)
         sf[:, 1].index_add_(0, sv, a * (d < 0.35).float() * first)
-        sf[:, 2].index_add_(0, sv, ended.float() * first)
-        sf[:, 3].index_add_(0, sv, hit.float() * first)
+        sf[:, 2].index_add_(0, sv, all_ended.float() * first)
+        sf[:, 3].index_add_(0, sv, (self.ball_touched & all_ended).float() * first)
+        ended = all_ended
         self.ball_active &= ~ended
         self.balls_done += ended.long()
         if self.s3:
@@ -567,10 +604,12 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         # S2 terms (weights 0 in S1).
         arr = self._arrive.float()
         sw = core.r_swing(self._e_pos, self._e_ori, self._v_n, self.sigma_p, self.sigma_r, self.sigma_v, self.v_cap)
-        v["swing"] = w["swing"] * sw * arr / dt
+        in_ball = (~self.ball_is_out).float()
+        v["swing"] = w["swing"] * sw * arr * in_ball / dt
         self.stats[STAT_KEYS.index("swing_sum")] += (sw * arr).sum()
         v["racket_style"] = w["racket_style"] * core.r_racket_style(self._axis_y) * active
-        v["contact"] = w["contact"] * self._hit_now.float() / dt
+        v["contact"] = w["contact"] * self._hit_now.float() * in_ball / dt
+        v["out_touch"] = w["out_touch"] * (self._hit_now & ~self.ball_touched_before_step & self.ball_is_out).float() / dt
         # S3: predicted return outcome one control step after our hit (the shuttle has left the racket).
         score = torch.zeros_like(d)
         depth_s = torch.zeros_like(d)
@@ -582,9 +621,9 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
             pos = self._shuttle.data.root_pos_w[ids] - self.scene.env_origins[ids]
             vel = self._shuttle.data.root_lin_vel_w[ids]
             net_z, land = predict_flight(pos, vel, core.DRAG_OVER_MASS, dt=0.02, max_steps=200)
-            sc = core.return_outcome_score(net_z, land)
+            sc = (core.return_outcome_score_strict if self.strict_return else core.return_outcome_score)(net_z, land)
             lost = self.rally_resolved[ids] & (self.rally_winner[ids] != 0)
-            sc = torch.where(lost, torch.zeros_like(sc), sc)
+            sc = torch.where(lost | self.ball_is_out[ids], torch.zeros_like(sc), sc)  # no return credit for out balls
             score[ids] = sc
             dep, away = core.return_placement(land)
             depth_s[ids] = dep * sc
@@ -601,6 +640,9 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
             self.stats[STAT_KEYS.index("rin_vreq_sum")] += (gf * vreq).sum()
             self.stats[STAT_KEYS.index("rin_hard")] += (gf * (pok & (vreq > 2.4)).float()).sum()
             self.stats[STAT_KEYS.index("rin_inv")] += (gf * (~pok).float()).sum()
+            self.stats[STAT_KEYS.index("pr_n")] += float(ids.numel())
+            self.stats[STAT_KEYS.index("pr_wide")] += ((land[:, 1].abs() > core.SINGLES_HALF_W) & (land[:, 0] > 0)).float().sum()
+            self.stats[STAT_KEYS.index("pr_long")] += (land[:, 0] > core.HALF_LEN).float().sum()
             self.pred_over[ids] = torch.isfinite(net_z) & (net_z > core.NET_H_RET) & ~lost
             self.stats[STAT_KEYS.index("pred_sum")] += sc.sum()
             self.stats[STAT_KEYS.index("pred_n")] += float(ids.numel())
@@ -611,7 +653,9 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         v["ret_away"] = w["ret_away"] * away_s / dt
         v["ret_press"] = w["ret_press"] * press_s / dt
         v["ret_hard"] = w["ret_hard"] * hard_s / dt
-        v["ret_result"] = w["ret_result"] * core.return_result(self._touched_end, self._ended_now, self._won_now) / dt
+        rr_ = core.return_result(self._touched_end, self._ended_now, self._won_now, bad=self.bad_return)
+        v["ret_result"] = w["ret_result"] * torch.where(self._out_end, torch.zeros_like(rr_), rr_) / dt
+        v["let_out"] = w["let_out"] * (self._ended_now & self._out_end & ~self._touched_end & self._won_now).float() / dt
         v["recover"] = w["recover"] * core.r_track(self._rec_d) * self._rec_pending.float() / dt
         self._rec_pending = torch.zeros_like(self._rec_pending)
         tau = robot.data.applied_torque
@@ -700,13 +744,17 @@ class ReceiveBadmintonEnv(ServeBadmintonEnv):
         out["rin_vreq"] = c["rin_vreq_sum"] / c["rin_n"] if c["rin_n"] else nan  # invalid counted as 0
         out["rin_hard"] = c["rin_hard"] / c["rin_n"] if c["rin_n"] else nan
         out["rin_inv"] = c["rin_inv"] / c["rin_n"] if c["rin_n"] else nan
+        out["out_touch"] = c["out_touched"] / c["out_n"] if c["out_n"] else nan
+        out["out_let"] = c["out_let"] / c["out_n"] if c["out_n"] else nan
+        out["pred_wide"] = c["pr_wide"] / c["pr_n"] if c["pr_n"] else nan  # predicted landing wide of a sideline
+        out["pred_long"] = c["pr_long"] / c["pr_n"] if c["pr_n"] else nan
         # First ball of an episode over all sources (= a play rally start).
         a1 = sum(r[0] for r in src1)
         e1 = sum(r[2] for r in src1)
         out["first_all_station_ok"] = sum(r[1] for r in src1) / a1 if a1 else nan
         out["first_all_hit"] = sum(r[3] for r in src1) / e1 if e1 else nan
         out["first_all_n"] = e1
-        names = ["syn"] + list(self.real_names) + (["rally"] if self.rally is not None else [])
+        names = ["syn"] + list(self.real_names) + (["rally"] if self.rally is not None else []) + (["out"] if self.outt is not None else [])
         for i, name in enumerate(names):
             na, ok, ne, h = src[i]
             out[f"src_{name}_station_ok"] = ok / na if na else nan

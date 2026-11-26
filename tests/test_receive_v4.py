@@ -335,4 +335,43 @@ def test_s5v3_weights():
 
     src = Path(__file__).resolve().parents[1] / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/receive/receive_env.py"
     text = src.read_text(encoding="utf-8")
-    assert "S5V3_WEIGHTS = dict(S5V2_WEIGHTS, ret_hard=4.0)" in text and '"ret_press", "ret_hard")' in text
+    assert "S5V3_WEIGHTS = dict(S5V2_WEIGHTS, ret_hard=4.0)" in text and '"ret_press", "ret_hard"' in text
+
+
+def test_s5d_out_table(core):
+    """Out balls clear the net, land 0.2-1.5 m outside our singles court, have an intercept, station = ready."""
+    tab, kind, w = core.build_out_table(n=400_000, seed=4)
+    assert len(tab) > 2000 and set(kind.unique().tolist()) == {0, 1}
+    net_z, land, _, _ = core.simulate_flight(tab.launch_pos, tab.launch_vel)
+    assert bool((net_z >= core.NET_CLEAR).all())
+    xo = -land[:, 0]
+    m = torch.maximum(xo - 6.70, land[:, 1].abs() - 2.59)
+    assert float(m.min()) >= 0.19 and float(m.max()) <= 1.51 and bool((xo > 0).all())
+    assert torch.allclose(tab.station, torch.tensor(core.READY_ROOT_XY).expand_as(tab.station))
+    assert float(w[kind == 0].sum()) == pytest.approx(0.5, abs=1e-4) and float(w.sum()) == pytest.approx(1.0, abs=1e-4)
+
+
+def test_return_result_out_ball_not_a_miss(core):
+    t = torch.tensor([True, True, False, False])
+    e = torch.ones(4, dtype=torch.bool)
+    w = torch.tensor([True, False, False, True])
+    r = core.return_result(t, e, w)
+    assert r.tolist() == pytest.approx([1.0, -0.2, -0.5, 0.0])  # last: untouched but won (went out)
+
+
+def test_s5v4_weights():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/receive/receive_env.py").read_text(encoding="utf-8")
+    assert "S5V4_WEIGHTS = dict(S5V3_WEIGHTS, let_out=10.0, out_touch=-10.0)" in text and '"let_out", "out_touch")' in text
+
+
+def test_s5d_strict_return_score(core):
+    nz = torch.full((6,), 2.5)
+    land = torch.tensor([[3.0, 0.0], [3.0, 2.3], [3.0, 2.59], [3.0, 2.69], [6.69, 0.0], [6.8, 0.0]])
+    old = core.return_outcome_score(nz, land)
+    new = core.return_outcome_score_strict(nz, land)
+    assert float(new[0]) == pytest.approx(1.0) and 0.7 < float(new[1]) < 0.9
+    assert float(new[2]) == pytest.approx(0.0, abs=1e-5) and float(new[3]) == 0.0 and float(new[5]) == 0.0
+    assert float(old[3]) > 0.3  # the soft tail S5c exploited: 0.1 m wide still paid ~0.36
+    assert float(new[4]) < 0.05

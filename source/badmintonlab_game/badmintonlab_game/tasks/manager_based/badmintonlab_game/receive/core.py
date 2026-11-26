@@ -481,6 +481,61 @@ def build_rally_table(
     return FeederTable(pos, vel, pt, t, d_need, station), cell, w
 
 
+def build_out_table(
+    n: int = 3_000_000,
+    seed: int = 29,
+    device="cpu",
+    margin: tuple = (0.2, 1.5),
+    t_min: float = 0.35,
+    v_max: float = 3.0,
+) -> tuple[FeederTable, torch.Tensor, torch.Tensor]:
+    """S5d (11-26) out balls: launches like the rally table (plus serve-like ones from the opponent's service
+    area) that clear the net but land ``margin`` m outside our singles court (long behind the back line or wide
+    of a sideline) -- the ones worth leaving alone. ``v_max`` is unused (kept for the call signature).
+    Returns the table, the kind (0 long, 1 wide) and sampling weights (each kind half of the mass)."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    def u(lo, hi):
+        return lo + (hi - lo) * torch.rand(n, generator=gen)
+
+    pos = torch.stack((u(1.0, 6.0), u(-2.4, 2.4), u(0.6, 1.5)), dim=-1)
+    sp, el, az = u(4.0, 20.0), torch.deg2rad(u(-5.0, 75.0)), torch.deg2rad(u(-40.0, 40.0))
+    vel = torch.stack((-sp * torch.cos(el) * torch.cos(az), sp * torch.cos(el) * torch.sin(az), sp * torch.sin(el)), dim=-1)
+    pos, vel = pos.to(device), vel.to(device)
+    net_z, land, t_land, _ = simulate_flight(pos, vel)
+    xo = -land[:, 0]  # distance behind the net on our half
+    long_m = xo - 6.70
+    wide_m = land[:, 1].abs() - 2.59
+    m = torch.maximum(long_m, wide_m)
+    keep = (net_z >= NET_CLEAR) & (xo > 0.0) & (m >= margin[0]) & (m <= margin[1])
+    pos, vel, kind, t_land = pos[keep], vel[keep], (wide_m[keep] >= long_m[keep]).long(), t_land[keep]
+    # Most out balls have no intercept in the hitting band (it ends 6.6 m behind the net / inside the sidelines),
+    # so the policy sees no target -- S5c still went for them. Keep them all; t_arr = intercept time or 0.9 x
+    # landing time (only used for the arrival step / level, swing is off for out balls).
+    pt, t, ok = predict_intercept_multi(pos, vel)
+    t = torch.where(ok, t, 0.9 * t_land)
+    keep = (t >= t_min) & torch.isfinite(t)
+    pos, vel, kind, pt, t = pos[keep], vel[keep], kind[keep], pt[keep], t[keep]
+    ready = torch.tensor(READY_ROOT_XY, device=pos.device)
+    cnt = torch.bincount(kind, minlength=2).float().clamp(min=1.0)
+    w = (0.5 / cnt)[kind]
+    # station = ready position: the right move for a ball going out is to stay home.
+    st = ready.expand(pos.shape[0], 2).clone()
+    return FeederTable(pos, vel, pt, t, torch.zeros_like(t), st), kind, w
+
+
+def return_result(touched: torch.Tensor, ended: torch.Tensor, won: torch.Tensor, bad: float = 0.2, miss: float = 0.5) -> torch.Tensor:
+    """Ball-end event in [-miss, 1]: +1 return won the rally, -bad touched but faulted, -miss never touched and lost.
+
+    A touched-but-bad return must stay better than not touching (bad < miss), otherwise the policy learns
+    to avoid the shuttle. 11-26: an untouched ball that is still won (it went out) is no longer a miss; the
+    S5d let_out term scores it. Fed in-court balls cannot be won untouched, so S1-S5c are unchanged.
+    """
+    t = touched & ended
+    good = t & won
+    return good.float() - bad * (t & ~won).float() - miss * (ended & ~touched & ~won).float()
+
+
 def cell_weights_from_grid(per_row: dict, cell: list, n_cells: int, base: float = 0.5, min_n: int = 5) -> dict:
     """Weak-cell weights from an eval_grid.py result: ``base + (1 - return-in rate)``; cells without enough
     finished balls (e.g. no target before the band was widened) get the maximum ``base + 1``."""
@@ -670,6 +725,24 @@ def return_outcome_score(net_z: torch.Tensor, land_xy: torch.Tensor, margin: flo
     return s_net * s_x * s_y
 
 
+def return_outcome_score_strict(net_z: torch.Tensor, land_xy: torch.Tensor, margin: float = 0.15, net_scale: float = 0.5,
+                                edge_x: float = 0.4, edge_y: float = 0.35) -> torch.Tensor:
+    """S5d (11-26): like ``return_outcome_score`` but no credit outside the court. 1 inside a safety margin
+    (``edge_x`` before the back line, ``edge_y`` inside the sidelines), linear to 0 at the line, 0 beyond.
+
+    S5c exploited the soft tails of the old score (0.51 on the sideline, ~0.36 at 0.1 m out) because the
+    placement terms (depth / press / hard, multiplied by this score) grow towards the lines: in play 51 of its
+    67 lost touched receive rallies vs the course baseline were returns wide of the sideline (v2: 3 of 15).
+    """
+    clear = net_z - NET_H_RET
+    s_net = torch.exp(-torch.clamp(margin - clear, min=0.0) / net_scale)
+    s_net = torch.where(torch.isfinite(net_z), s_net, torch.zeros_like(s_net))
+    x, y = land_xy[..., 0], land_xy[..., 1]
+    s_x = torch.clamp((HALF_LEN - x) / edge_x, 0.0, 1.0) * (x > 0.0).float()
+    s_y = torch.clamp((SINGLES_HALF_W - y.abs()) / edge_y, 0.0, 1.0)
+    return s_net * s_x * s_y
+
+
 # S5b (11-14) return placement, receiver frame (we hit towards +x). The opponent's ready root mirrors ours
 # (play mirrors both horizontal axes); S4 self-rallies showed both sides recover to within ~0.23 m of it.
 OPP_READY_XY = (-READY_ROOT_XY[0], -READY_ROOT_XY[1])
@@ -730,17 +803,6 @@ def cell_boost(cell_w: dict, boosts: dict) -> dict:
             if (k[0] == "x" and int(k[1:]) == ix) or (k[0] == "y" and int(k[1:]) == iy) or (k[0] == "a" and int(k[1:]) == ia):
                 out[c] *= float(f)
     return out
-
-
-def return_result(touched: torch.Tensor, ended: torch.Tensor, won: torch.Tensor, bad: float = 0.2, miss: float = 0.5) -> torch.Tensor:
-    """Ball-end event in [-miss, 1]: +1 return won the rally, -bad touched but faulted, -miss never touched.
-
-    A touched-but-bad return must stay better than not touching (bad < miss), otherwise the policy learns
-    to avoid the shuttle.
-    """
-    t = touched & ended
-    good = t & won
-    return good.float() - bad * (t & ~won).float() - miss * (ended & ~touched).float()
 
 
 def s3_next_gap(touched: torch.Tensor, steps_since_hit: torch.Tensor, t_return_steps: torch.Tensor, miss_gap_steps: int) -> torch.Tensor:

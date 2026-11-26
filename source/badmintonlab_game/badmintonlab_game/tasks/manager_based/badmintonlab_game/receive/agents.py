@@ -154,7 +154,9 @@ class ReceiveRunner(ServeRunner):
                 + f" | first: hit={rates['first_all_hit']:.3f} over={rates['first_ret_over']:.3f} in={rates['first_ret_in']:.3f}"
                 + f" | home_d={rates['home_d_mean']:.2f} rec_d={rates['rec_d_mean']:.2f} rec_ok={rates['rec_ok']:.2f} fall_ball={rates['fall_ball']:.4f}"
                 + f" | rin_x={rates['rin_x']:.2f} rin_away={rates['rin_away']:.2f} rin_deep={rates['rin_deep']:.2f}"
-                + f" rin_vreq={rates['rin_vreq']:.2f} rin_hard={rates['rin_hard']:.2f} rin_inv={rates['rin_inv']:.2f}",
+                + f" rin_vreq={rates['rin_vreq']:.2f} rin_hard={rates['rin_hard']:.2f} rin_inv={rates['rin_inv']:.2f}"
+                + f" | out_touch={rates.get('out_touch', float('nan')):.2f} out_let={rates.get('out_let', float('nan')):.2f}"
+                + f" pred_wide={rates.get('pred_wide', float('nan')):.3f} pred_long={rates.get('pred_long', float('nan')):.3f}",
                 flush=True,
             )
         if getattr(cur, "stage", "S1") == "S2":
