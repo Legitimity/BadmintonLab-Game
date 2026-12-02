@@ -46,7 +46,10 @@ parser.add_argument("--stage", default="S1", choices=("S1", "S2", "S3", "S4", "S
 # 11-15 S5b-v2: --s5_weights v2 (ret_press replaces ret_away, depth 6, press 8); --blend_from S5 when starting from
 # an S5b checkpoint, with --fresh_curriculum so the 200-iteration blend and the s5_* milestones restart.
 parser.add_argument("--s5_weights", default="v1", choices=("v1", "v2", "v3", "v4"))
-parser.add_argument("--blend_from", default="S4", choices=("S4", "S5", "S5V2", "S5V3"))
+parser.add_argument("--blend_from", default="S4", choices=("S4", "S5", "S5V2", "S5V3", "S5V4"))
+# 12-02 S5e: recorded closed-loop multi-shot returns from record_rallies.py mixed into the 2nd+ rally table.
+parser.add_argument("--real_rallies", nargs="*", default=[], help="S5e: multi-shot return files from record_rallies.py")
+parser.add_argument("--real_rally_share", type=float, default=0.7, help="S5e: share of rally table mass on recorded returns")
 # 11-26 S5d: out balls (land 0.2-1.5 m outside our court) fed with probability --out_frac; leaving them is scored.
 parser.add_argument("--out_frac", type=float, default=0.0)
 # 11-26 S5d: strict in-court return score (no credit outside the lines) and a larger touched-but-lost penalty.
@@ -179,6 +182,7 @@ def main(env_cfg, agent_cfg):
                                               real_serves=args_cli.real_serves, real_frac=args_cli.real_frac, w=args_cli.w,
                                               real_style_w=args_cli.real_style_w, rally_frac=args_cli.rally_frac,
                                               s5_weights=args_cli.s5_weights, blend_from=args_cli.blend_from, rally_boost=args_cli.rally_boost, out_frac=args_cli.out_frac, out_margin=list(args_cli.out_margin), strict_return=args_cli.strict_return, bad_return=args_cli.bad_return,
+                                              real_rallies=args_cli.real_rallies, real_rally_share=args_cli.real_rally_share,
                                               fresh_curriculum=args_cli.fresh_curriculum,
                                               rally_grid=args_cli.rally_grid, rally_vmax=args_cli.rally_vmax, balls=env_cfg.balls_per_episode,
                                               t_return=args_cli.t_return,
@@ -207,7 +211,7 @@ def main(env_cfg, agent_cfg):
                 s4w[k] = float(v)
             # start weights: what the init checkpoint was trained with (S3 run: approach=1; S5 starts from S4/S5a)
             if args_cli.stage == "S5":
-                s3w = dict({"S4": S4_WEIGHTS, "S5": S5_WEIGHTS, "S5V2": S5V2_WEIGHTS, "S5V3": S5V3_WEIGHTS}[args_cli.blend_from])
+                s3w = dict({"S4": S4_WEIGHTS, "S5": S5_WEIGHTS, "S5V2": S5V2_WEIGHTS, "S5V3": S5V3_WEIGHTS, "S5V4": S5V4_WEIGHTS}[args_cli.blend_from])
             else:
                 s3w = dict(S3_WEIGHTS, approach=1.0)
             cur = core.S3Curriculum(s2_weights=s3w, s3_weights=s4w, stage=args_cli.stage, blend_iters=200)
@@ -228,6 +232,14 @@ def main(env_cfg, agent_cfg):
                 if args_cli.rally_boost:
                     cell_w = core.cell_boost(cell_w, _style_w(args_cli.rally_boost))
             tab, cells, rw = core.build_rally_table(device="cpu", cell_w=cell_w, v_max=args_cli.rally_vmax)
+            cnt = torch.bincount(cells, minlength=75).view(5, 15).sum(-1).tolist()
+            share = [float(rw[(cells // 15) == i].sum() / rw.sum()) for i in range(5)]
+            ys = [round(float(rw[((cells // 3) % 5) == i].sum() / rw.sum()), 3) for i in range(5)]
+            asr = [round(float(rw[(cells % 3) == i].sum() / rw.sum()), 3) for i in range(3)]
+            if args_cli.real_rallies:
+                tab, rw, r_infos = core.merge_real_rallies(tab, rw, args_cli.real_rallies, args_cli.real_rally_share, v_max=args_cli.rally_vmax, device="cpu")
+                for ri in r_infos:
+                    print(f"[INFO] real rallies {ri} (share {args_cli.real_rally_share})", flush=True)
             unwrapped.set_rally(tab, rw, args_cli.rally_frac)
             unwrapped.strict_return = bool(args_cli.strict_return)
             unwrapped.bad_return = float(args_cli.bad_return)
@@ -237,10 +249,6 @@ def main(env_cfg, agent_cfg):
                 unwrapped.set_out(ot, ow, args_cli.out_frac)
                 print(f"[INFO] S5d out table {len(ot)} rows (long {int((ok_kind == 0).sum())}, wide {int((ok_kind == 1).sum())}), "
                       f"frac {args_cli.out_frac}, margin {tuple(args_cli.out_margin)}", flush=True)
-            cnt = torch.bincount(cells, minlength=75).view(5, 15).sum(-1).tolist()
-            share = [float(rw[(cells // 15) == i].sum() / rw.sum()) for i in range(5)]
-            ys = [round(float(rw[((cells // 3) % 5) == i].sum() / rw.sum()), 3) for i in range(5)]
-            asr = [round(float(rw[(cells % 3) == i].sum() / rw.sum()), 3) for i in range(3)]
             print(f"[INFO] rally sampled share per y-column (fh..bh) {ys}; per apex (flat/mid/high) {asr}; boost {args_cli.rally_boost}", flush=True)
             print(f"[INFO] S4 rally table {len(tab)} rows; rows per x-band {cnt}; sampled share per x-band {[round(x, 3) for x in share]}; "
                   f"cell weights {'from ' + args_cli.rally_grid if cell_w else 'equal'}", flush=True)

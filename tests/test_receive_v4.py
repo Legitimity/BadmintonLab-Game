@@ -375,3 +375,20 @@ def test_s5d_strict_return_score(core):
     assert float(new[2]) == pytest.approx(0.0, abs=1e-5) and float(new[3]) == 0.0 and float(new[5]) == 0.0
     assert float(old[3]) > 0.3  # the soft tail S5c exploited: 0.1 m wide still paid ~0.36
     assert float(new[4]) < 0.05
+
+
+def test_s5e_merge_real_rallies(core, tmp_path):
+    syn_tab, _, syn_w = core.build_rally_table(n=60_000, seed=7)
+    n0 = len(syn_tab)
+    p1 = tmp_path / "r1.pt"
+    p2 = tmp_path / "r2.pt"
+    torch.save({"pos": syn_tab.launch_pos[:40], "vel": syn_tab.launch_vel[:40]}, p1)
+    torch.save({"pos": syn_tab.launch_pos[40:100], "vel": syn_tab.launch_vel[40:100]}, p2)
+    merged, mw, infos = core.merge_real_rallies(syn_tab, syn_w, [str(p1), str(p2)], real_share=0.7, v_max=3.5)
+    assert len(merged) == n0 + 100
+    assert len(infos) == 2 and infos[0]["n_vmax"] == 40 and infos[1]["n_vmax"] == 60
+    assert float(mw[:n0].sum()) == pytest.approx(0.3, abs=1e-5)
+    assert float(mw[n0:].sum()) == pytest.approx(0.7, abs=1e-5)
+    assert float(mw[n0 : n0 + 40].sum()) == pytest.approx(0.35, abs=1e-5)
+    assert float(mw[n0 + 40 :].sum()) == pytest.approx(0.35, abs=1e-5)
+

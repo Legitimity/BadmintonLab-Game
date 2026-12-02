@@ -524,6 +524,45 @@ def build_out_table(
     return FeederTable(pos, vel, pt, t, torch.zeros_like(t), st), kind, w
 
 
+def merge_real_rallies(
+    syn_tab: FeederTable,
+    syn_w: torch.Tensor,
+    real_paths: list,
+    real_share: float = 0.7,
+    v_max: float = 3.5,
+    device="cpu",
+) -> tuple[FeederTable, torch.Tensor, list]:
+    """S5e (12-02): combine the synthetic 75-cell rally table with real multi-shot returns recorded in play
+    (``record_rallies.py``). ``real_share`` of the probability mass goes to the recorded rally returns (shared
+    equally across ``real_paths``), and ``1 - real_share`` stays on the synthetic rally table."""
+    syn_w = syn_w.to(device).float()
+    syn_w = syn_w / syn_w.sum().clamp(min=1e-9)
+    if not real_paths or real_share <= 0.0:
+        return syn_tab, syn_w, []
+    rtabs, rws, infos = [], [], []
+    for p in real_paths:
+        d = torch.load(p, map_location="cpu")
+        t, info = table_from_serves_v4(d["pos"], d["vel"], device=device)
+        v_req = required_speed(t.d_need, t.t_arr)
+        keep = v_req <= v_max
+        t = FeederTable(*(getattr(t, k)[keep] for k in ("launch_pos", "launch_vel", "int_pos", "t_arr", "d_need", "station")))
+        info["file"] = p
+        info["n_vmax"] = int(len(t))
+        infos.append(info)
+        if len(t) > 0:
+            rtabs.append(t)
+            rws.append(torch.full((len(t),), 1.0 / len(t), device=device))
+    if not rtabs:
+        return syn_tab, syn_w, infos
+    share_r = float(min(max(real_share, 0.0), 1.0))
+    rw = torch.cat(rws)
+    rw = rw / rw.sum().clamp(min=1e-9) * share_r
+    sw = syn_w * (1.0 - share_r)
+    merged = concat_tables([syn_tab] + rtabs)
+    return merged, torch.cat([sw, rw]), infos
+
+
+
 def return_result(touched: torch.Tensor, ended: torch.Tensor, won: torch.Tensor, bad: float = 0.2, miss: float = 0.5) -> torch.Tensor:
     """Ball-end event in [-miss, 1]: +1 return won the rally, -bad touched but faulted, -miss never touched and lost.
 
